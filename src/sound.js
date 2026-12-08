@@ -53,12 +53,74 @@ function ensure() {
   const d = noiseBuf.getChannelData(0)
   for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1
 
+  ctx.onstatechange = emit
+
   document.addEventListener('visibilitychange', () => {
     if (!ctx) return
-    if (document.hidden) ctx.suspend()
-    else if (!muted) ctx.resume()
+    if (document.hidden) {
+      ctx.suspend()
+      keepAlive?.pause()
+    } else if (!muted && unlocked) {
+      ctx.resume()
+      keepAlive?.play().catch(() => {})
+    }
   })
   return ctx
+}
+
+/* ---------------- iPhone / iPad fixes ----------------
+ * 1. iOS only unlocks audio on a real tap (finger lifted), and only while ctx.resume() is called
+ *    inside that tap — so unlock() must be safe to call again until audio is truly running.
+ * 2. The ring/silent switch mutes Web Audio. Asking for the "playback" audio session (iOS 17+)
+ *    and playing a silent <audio> loop (older iOS) makes the page behave like a music player,
+ *    which ignores the silent switch.
+ */
+
+let keepAlive = null
+
+function silentWavUrl() {
+  const rate = 8000
+  const len = rate / 2
+  const buf = new ArrayBuffer(44 + len)
+  const v = new DataView(buf)
+  const str = (o, txt) => [...txt].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)))
+  str(0, 'RIFF')
+  v.setUint32(4, 36 + len, true)
+  str(8, 'WAVE')
+  str(12, 'fmt ')
+  v.setUint32(16, 16, true)
+  v.setUint16(20, 1, true)
+  v.setUint16(22, 1, true)
+  v.setUint32(24, rate, true)
+  v.setUint32(28, rate, true)
+  v.setUint16(32, 1, true)
+  v.setUint16(34, 8, true)
+  str(36, 'data')
+  v.setUint32(40, len, true)
+  for (let i = 0; i < len; i++) v.setUint8(44 + i, 128)
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
+}
+
+function unlockMobile() {
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback'
+  } catch {
+    /* not supported */
+  }
+  if (!keepAlive) {
+    keepAlive = new Audio(silentWavUrl())
+    keepAlive.loop = true
+    keepAlive.preload = 'auto'
+    keepAlive.setAttribute('playsinline', '')
+  }
+  keepAlive.play().catch(() => {})
+  // classic iOS unlock: play one silent sample inside the tap
+  const b = ctx.createBuffer(1, 1, 22050)
+  const src = ctx.createBufferSource()
+  src.buffer = b
+  src.connect(ctx.destination)
+  src.start(0)
+  if (ctx.state !== 'running') ctx.resume().catch(() => {})
 }
 
 const freq = (midi) => 440 * Math.pow(2, (midi - 69) / 12)
@@ -274,7 +336,8 @@ function stopMusic() {
 /* ---------------- public API ---------------- */
 
 function emit() {
-  listeners.forEach((fn) => fn({ muted, unlocked }))
+  const running = !!ctx && ctx.state === 'running'
+  listeners.forEach((fn) => fn({ muted, unlocked, running }))
 }
 
 function ready() {
@@ -289,6 +352,10 @@ const sound = {
   },
   get unlocked() {
     return unlocked
+  },
+  /** true once the browser is actually producing sound */
+  get running() {
+    return !!ctx && ctx.state === 'running'
   },
 
   subscribe(fn) {
@@ -315,12 +382,18 @@ const sound = {
     return true
   },
 
-  /** Call from any user gesture. Starts the music the first time. */
+  /**
+   * Call from a user gesture (click / tap / key). Safe to call repeatedly:
+   * it keeps trying until the browser really lets audio run.
+   */
   unlock() {
-    if (unlocked || !ensure()) return
-    unlocked = true
-    ctx.resume()
-    if (!muted) startMusic()
+    if (muted || !ensure()) return
+    if (ctx.state === 'running' && unlocked && keepAlive && !keepAlive.paused) return
+    unlockMobile()
+    if (!unlocked) {
+      unlocked = true
+      startMusic()
+    }
     emit()
   },
 
@@ -333,8 +406,9 @@ const sound = {
       master.gain.setTargetAtTime(value ? 0 : 0.9, t, 0.08)
       if (value) {
         setTimeout(stopMusic, 300)
+        keepAlive?.pause()
       } else {
-        ctx.resume()
+        unlockMobile()
         unlocked = true
         startMusic()
       }

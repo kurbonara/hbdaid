@@ -65,13 +65,14 @@ export default function App() {
 
   // fallback: any tap/key also starts the music
   useEffect(() => {
-    const unlock = () => sound.unlock()
-    window.addEventListener('pointerdown', unlock, { once: true })
-    window.addEventListener('keydown', unlock, { once: true })
-    return () => {
-      window.removeEventListener('pointerdown', unlock)
-      window.removeEventListener('keydown', unlock)
+    // iOS only counts a finished tap (click / touchend), not pointerdown, as permission for audio
+    const events = ['click', 'touchend', 'keydown']
+    const unlock = () => {
+      sound.unlock()
+      if (sound.running) events.forEach((e) => window.removeEventListener(e, unlock))
     }
+    events.forEach((e) => window.addEventListener(e, unlock))
+    return () => events.forEach((e) => window.removeEventListener(e, unlock))
   }, [])
 
   useEffect(() => {
